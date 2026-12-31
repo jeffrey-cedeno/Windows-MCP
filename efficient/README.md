@@ -131,3 +131,53 @@ campos coincidan. En el último caso se agrupan en una sola consulta histórica.
 
 La consulta histórica solo es equivalente si se desea leer esa versión de la
 pantalla. No se midieron tokens, imágenes, latencia real ni costes de modelos.
+
+## Panel flotante y campos en segundo plano (Windows)
+
+Implementación propia inspirada en DeskPilot y WinAuto. Agrega `--panel` al
+final del comando de registro del adaptador para ver la herramienta más
+reciente, llamadas, bytes de texto y errores devueltos. Requiere tkinter en
+el Python del adaptador. Si falta, el inicio falla explícitamente. Pausar
+rechaza operaciones nuevas y los pasos restantes de un lote. Reanudar
+permite volver a pedirlos tras verificar el estado. Detener o cerrar el
+panel bloquea nuevas operaciones hasta reiniciar el adaptador. No cancela
+una operación en curso, revierte cambios ni detiene procesos ya lanzados.
+Se permiten métricas, consultas históricas y devolución de control.
+
+`--background` incluye el panel y habilita BackgroundField si Snapshot
+está habilitado. Para escribir también hacen falta `--actions` y Type.
+Esto habilita además los lotes con entrada. Revisa permisos por herramienta.
+Las operaciones de fondo usan el sistema local directamente, fuera del
+coordinador del servidor nativo, y nunca recurren a clics o teclas.
+Úsalas solo en campos de texto no sensibles, con permiso para el destino.
+
+Ejemplo de argumentos con identificadores ilustrativos que debes obtener
+de la ventana real en cada sesión
+
+```json
+{"op":"read","engine":"uia","pid":1000,"hwnd":12345,"title":"Editor","id":"field"}
+```
+
+Para escribir cambia op a set e incluye expected con el contenido actual y
+value con el nuevo texto. Mantén la ventana de destino en segundo plano.
+UIA usa PowerShell de Windows para consultar ValuePattern en una ventana
+principal por AutomationId o nombre accesible único. Para controles Win32
+Edit directos usa engine edit e id numérico del control. Excluye campos
+marcados como contraseña, sin garantizar que otras apps etiqueten bien
+los secretos. Verifica los resultados tras cualquier error. La app puede
+reaccionar al cambio de texto y activar otras ventanas. focus_same y
+cursor_same comparan extremos, sin vigilar movimientos intermedios.
+
+### Pruebas interactivas opcionales
+
+En Windows con Python y tkinter, desde la raíz
+
+```powershell
+py -B efficient/smoke_edit.py
+py -B efficient/smoke_wpf.py
+```
+
+Cada prueba abre un panel y una ventana desechable, comprueba pausa,
+escritura y lectura verificadas, compara foco y cursor, y cierra la prueba.
+La prueba Edit también verifica el rechazo de valores previos obsoletos.
+Estos scripts prueban el módulo de escritorio sin requerir Codex o MCP.

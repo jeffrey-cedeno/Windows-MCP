@@ -21,3 +21,8 @@ Use dedup only when multiplicity is irrelevant. For a single-window input
 batch set focus to a distinctive title substring. Pair changed=true on a later
 Snapshot with an explicit expected outcome and identical snapshot arguments.
 Request report only for diagnostics.
+
+Use BackgroundField only on authorized, non-sensitive text fields with verified
+window and process identifiers. Read live before setting, supply the exact
+expected value and verify afterward. Never switch to simulated foreground
+input on failure. Stop if focus changes or the panel blocks the operation.

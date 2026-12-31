@@ -73,7 +73,8 @@ def foreground():
 
 
 class Adapter:
-    def __init__(self, session, tools, recipes=None, actions=False, compact=False):
+    def __init__(self, session, tools, recipes=None, actions=False, compact=False, panel=None, background=False):
+        self.panel = panel
         self.session = session
         self.native = {t.name: t for t in tools}
         self.cache = OrderedDict()
@@ -93,6 +94,17 @@ class Adapter:
         self.tools.append(METRICS)
         if "Snapshot" in self.native:
             self.tools.append(VIEW)
+        self.bg_enabled = background and "Snapshot" in self.native and panel is not None
+        self.bg_write = actions and "Type" in self.native
+        if self.bg_enabled:
+            number = {"type": "integer", "minimum": 1}
+            field = {"type": "string", "maxLength": 8192}
+            self.tools.append(tool("BackgroundField",
+                "Read or set one non-sensitive background text field. Match PID, HWND, title and unique id or name. Set needs expected and value.",
+                {"op": {"enum": ["read", "set"] if self.bg_write else ["read"]},
+                 "engine": {"enum": ["uia", "edit"]}, "hwnd": number, "pid": number,
+                 "title": TEXT, "id": TEXT, "name": TEXT, "value": field, "expected": field},
+                ["op", "hwnd", "pid", "title"]))
         if "ControlStatus" in self.native:
             fields = {"steps": STEPS, "focus": TEXT, "report": {"type": "boolean"}}
             if self.recipes:
@@ -103,6 +115,8 @@ class Adapter:
     async def call(self, name, args):
         if name not in self.native:
             raise ValueError("Tool unavailable")
+        if self.panel and not (name == "ControlStatus" and args.get("release") is True):
+            self.panel.check(name)
         self.stats["local_calls"] += 1
         result = await self.session.call_tool(name, args)
         for item in result.content:
@@ -256,6 +270,14 @@ class Adapter:
                 return reply(dict(self.stats))
             if name in self.native:
                 result = await self.call(name, args)
+            elif name == "BackgroundField" and self.bg_enabled:
+                from desktop import background
+                self.stats["background_calls"] += 1
+                try:
+                    data = await asyncio.to_thread(background, args, self.bg_write, self.panel)
+                    result = reply(data, not data["focus_same"])
+                except (RuntimeError, ValueError, OSError) as exc:
+                    result = reply(str(exc), True)
             elif name == "Brief" and "Snapshot" in self.native:
                 result = await self.brief(args)
             elif name == "RunLocal" and "ControlStatus" in self.native:
@@ -266,6 +288,10 @@ class Adapter:
             self.stats["returned_text_bytes"] += sum(len(x.text.encode())
                 for x in result.content if x.type == "text")
             self.stats["errors"] += int(result.isError)
+            if self.panel:
+                self.panel.counts = (f"{self.stats['requests']} llamadas   /   "
+                                     f"{self.stats['returned_text_bytes']} B   /   "
+                                     f"{self.stats['errors']} errores")
             return result
 
 
@@ -295,6 +321,8 @@ if __name__ == "__main__":
     parser.add_argument("--recipes", type=Path)
     parser.add_argument("--actions", action="store_true")
     parser.add_argument("--compact", action="store_true")
+    parser.add_argument("--panel", action="store_true")
+    parser.add_argument("--background", action="store_true")
     parser.add_argument("--tools")
     parser.add_argument("--exclude-tools")
     args = parser.parse_args()
@@ -303,5 +331,16 @@ if __name__ == "__main__":
         if value:
             command.extend([flag, value])
     recipes = json.loads(args.recipes.read_text(encoding="utf8")) if args.recipes else {}
-    asyncio.run(serve(StdioServerParameters(command=args.python, args=command, env=dict(os.environ)),
-                      recipes=recipes, actions=args.actions, compact=args.compact))
+    panel = None
+    if args.panel or args.background:
+        from desktop import Panel
+        panel = Panel()
+        panel.start()
+    try:
+        child = StdioServerParameters(command=args.python, args=command, env=dict(os.environ))
+        asyncio.run(serve(child, recipes=recipes, actions=args.actions, compact=args.compact,
+                          panel=panel, background=args.background))
+    finally:
+        if panel:
+            panel.close()
+

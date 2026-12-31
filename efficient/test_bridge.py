@@ -163,6 +163,45 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.a.run("Brief", dict(opts, match="x"))).isError)
         self.assertEqual(len(self.fake.calls), 1)
 
+    async def test_panel(self):
+        from desktop import Panel
+        panel = Panel()
+        client = Adapter(self.fake, TOOLS, panel=panel)
+        panel.pause()
+        with self.assertRaises(RuntimeError):
+            await client.run("Snapshot", {})
+        self.assertFalse(self.fake.calls)
+        panel.pause()
+        await client.run("Snapshot", {})
+        self.assertIn("llamadas", panel.counts)
+        panel.stop()
+        panel.pause()
+        with self.assertRaises(RuntimeError):
+            await client.run("Click", {})
+        await client.run("ControlStatus", {"release": True})
+
+    async def test_background_filters(self):
+        from desktop import Panel
+        for enabled, tools, panel in [(True, TOOLS[2:], Panel()), (False, TOOLS, Panel()),
+                                      (True, TOOLS, None)]:
+            client = Adapter(self.fake, tools, panel=panel, background=enabled)
+            self.assertNotIn("BackgroundField", [t.name for t in client.tools])
+        client = Adapter(self.fake, TOOLS, actions=True, panel=Panel(), background=True)
+        self.assertFalse(client.bg_write)
+        args = dict(op="set", expected="", value="test", hwnd=1, pid=2, title="test", id="1")
+        self.assertTrue((await client.run("BackgroundField", args)).isError)
+
+    async def test_bg_routing(self):
+        from desktop import Panel
+        from unittest.mock import patch
+        client = Adapter(self.fake, TOOLS + [tool("Type", "write", {})],
+                         actions=True, panel=Panel(), background=True)
+        args = dict(op="set", expected="", value="hello", hwnd=1, pid=2, title="test", id="1")
+        with patch("desktop.background", return_value={"focus_same": True, "verified": True}) as bg:
+            self.assertTrue(unpack(await client.run("BackgroundField", args))["verified"])
+            bg.assert_called_once_with(args, True, client.panel)
+        self.assertFalse(self.fake.calls)
+
     async def test_stdio(self):
         child = StdioServerParameters(command=sys.executable, args=[str(ROOT/"fixture.py")])
         async with stdio_client(child) as io, ClientSession(*io) as session:
