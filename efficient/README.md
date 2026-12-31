@@ -73,3 +73,61 @@ subprocesos MCP. Cambia dos de cien líneas y reconstruye la segunda vista
 exactamente. El par pasa de 4168 a 2532 bytes de texto. El ahorro depende
 de cuánto cambia la pantalla. Falta validar en Windows con las aplicaciones
 reales y medir tokens y latencia de extremo a extremo.
+
+## Consultas agrupadas y verificación de lotes
+
+Esta revisión implementa de forma independiente ideas de
+[mcp-windows](https://github.com/sbroenne/mcp-windows) (lectura selectiva),
+[DeskPilot](https://github.com/iamtahiralvi/DeskPilot) (compactación e informes)
+y [WinAuto](https://github.com/PingPong2534/winauto-mcp) (comprobaciones previas).
+No instala esos proyectos ni requiere sus servicios.
+
+1. Pide Brief con `{"window":"notepad","any_of":["File","Edit"],"dedup":true}`.
+   any_of admite hasta 32 cadenas literales, ignora mayúsculas y devuelve la
+   unión en orden de pantalla. dedup elimina solo líneas idénticas. Omítelo
+   cuando importe contar elementos. match y any_of son excluyentes.
+2. Para buscar en la MISMA captura manda `{"cached":"REV","match":"Save"}`.
+   El resultado histórico puede estar desactualizado. Solo úsalo para análisis.
+   La memoria ahora incluye el texto capturado antes de aplicar filtros, hasta
+   ocho revisiones con 1,5 millones de caracteres de origen en total por proceso.
+   No compartas el proceso entre usuarios. Una revisión expulsada requiere
+   captura nueva. Una captura demasiado grande se marca uncached.
+3. Si aparece next_offset, pásalo como offset con cached y los mismos filtros.
+   Los offsets son caracteres, pueden dividir una línea. El límite original del
+   árbol sigue aplicando. Para ampliar el árbol repite una lectura en vivo.
+4. since siempre vuelve a consultar Windows. Si toda la fuente textual
+   normalizada coincide, reutiliza la revisión con edits vacío. Si solo cambia
+   contenido fuera del filtro puede haber edits vacío con otra revisión.
+5. RunLocal admite focus (parte del título de la ventana en primer plano).
+   En Windows comprueba ese texto y el mismo HWND antes de cada paso. No
+   impide cambios de foco durante una acción ni valida el control individual.
+   report agrega tiempos y cambios entre capturas. changed en un Snapshot
+   exige una diferencia textual respecto al Snapshot anterior con argumentos
+   idénticos. Combínalo con expect para verificar el resultado específico.
+   Ejemplo de solo lectura, ajustando el título al idioma local
+
+   ```json
+   {"focus":"Notepad","report":true,"steps":[{"tool":"Snapshot","args":{"window":"notepad"},"expect":"Notepad"}]}
+   ```
+
+### Comparación reproducible
+
+Desde la raíz del repositorio con PowerShell y uv
+
+```powershell
+git show d9352e976cafa95c0e3e7f4fa3fcd767a0d7cb1d:efficient/bridge.py | Set-Content -Encoding utf8 "$env:TEMP/windows-mcp-baseline.py"
+uv run --no-project --python 3.12 --with mcp==1.29.0 --with jsonschema efficient/benchmark.py "$env:TEMP/windows-mcp-baseline.py"
+```
+
+La prueba incluye una captura, nueve comprobaciones sin cambios y la lectura
+de diez campos de una pantalla sintética estática. El script verifica que los
+campos coincidan. En el último caso se agrupan en una sola consulta histórica.
+
+| Variante | Solicitudes | Capturas | Bytes de respuesta textual |
+| --- | ---: | ---: | ---: |
+| Anterior | 20 | 20 | 4373 |
+| Actual con consultas individuales en vivo | 20 | 20 | 3977 |
+| Actual con consulta histórica agrupada | 11 | 10 | 3266 |
+
+La consulta histórica solo es equivalente si se desea leer esa versión de la
+pantalla. No se midieron tokens, imágenes, latencia real ni costes de modelos.

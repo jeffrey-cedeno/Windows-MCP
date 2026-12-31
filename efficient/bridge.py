@@ -40,15 +40,36 @@ READ = {"Snapshot", "WaitFor", "Wait", "DisplayInventory"}
 WRITE = {"Click", "Type", "Shortcut", "Scroll", "MultiEdit", "MultiSelect", "Move"}
 STEP = {"type": "object", "required": ["tool"], "additionalProperties": False,
         "properties": {"tool": {"enum": sorted(READ | WRITE)},
-                       "args": {"type": "object"}, "expect": TEXT}}
+                       "args": {"type": "object"}, "expect": TEXT,
+                       "changed": {"type": "boolean"}}}
 STEPS = {"type": "array", "minItems": 1, "maxItems": 20, "items": STEP}
-VIEW = tool("Brief", "Text UI. Optional literal filter. Pass prior rev as since for line edits.", {
+VIEW = tool("Brief", "UI text. since=rev for edits. cached=rev searches old text only, never for actions. offset in chars.", {
     "window": TEXT, "region": {"type": "array", "items": {"type": "integer"},
                              "minItems": 4, "maxItems": 4},
-    "dom": {"type": "boolean"}, "match": TEXT, "since": TEXT,
+    "dom": {"type": "boolean"},
+    "dedup": {"type": "boolean"}, "offset": {"type": "integer", "minimum": 0},
+    "cached": TEXT, "match": TEXT,
+    "any_of": {"type": "array", "items": TEXT, "minItems": 1, "maxItems": 32}, "since": TEXT,
     "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
     "budget": {"type": "integer", "minimum": 256, "maximum": 50000}})
 METRICS = tool("UsageLocal", "Session counts, text bytes and elapsed ms.", {})
+
+
+def foreground():
+    """Return HWND and caption without sending other window titles to the model."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    user = ctypes.WinDLL("user32")
+    user.GetForegroundWindow.restype = wintypes.HWND
+    user.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    handle = user.GetForegroundWindow()
+    if not handle:
+        return None
+    buf = ctypes.create_unicode_buffer(2048)
+    user.GetWindowTextW(handle, buf, len(buf))
+    return handle, buf.value
 
 
 class Adapter:
@@ -56,6 +77,7 @@ class Adapter:
         self.session = session
         self.native = {t.name: t for t in tools}
         self.cache = OrderedDict()
+        self.foreground = foreground
         self.stats = Counter()
         self.lock = asyncio.Lock()
         self.recipes = recipes or {}
@@ -72,10 +94,10 @@ class Adapter:
         if "Snapshot" in self.native:
             self.tools.append(VIEW)
         if "ControlStatus" in self.native:
-            fields = {"steps": STEPS}
+            fields = {"steps": STEPS, "focus": TEXT, "report": {"type": "boolean"}}
             if self.recipes:
                 fields["recipe"] = {"enum": list(self.recipes)}
-            self.tools.append(tool("RunLocal", "Sequential steps or trusted recipe. expect checks literal output. Stops on error. Allowed: " +
+            self.tools.append(tool("RunLocal", "Checked steps or recipe. focus=title substring locks input to foreground HWND. report adds step stats. Allowed: " +
                                    ",".join(sorted(self.allowed & self.native.keys())), fields))
 
     async def call(self, name, args):
@@ -98,36 +120,79 @@ class Adapter:
         opts.update({k: args[k] for k in ("window", "region") if k in args})
         if "region" in opts and "window" in opts:
             return reply("Choose window or region", True)
-        result = await self.call("Snapshot", opts)
-        if result.isError or any(x.type != "text" for x in result.content):
-            return result
-        needle = args.get("match", "").casefold()
-        lines = [s.rstrip() for x in result.content for s in x.text.splitlines() if s.strip()]
-        selected = [s for s in lines if needle in s.casefold()]
+        if "match" in args and "any_of" in args:
+            return reply("Choose match or any_of", True)
+        cached = args.get("cached")
+        if cached:
+            if any(k in args for k in ("since", "window", "region", "dom", "limit")):
+                return reply("Cached view inherits capture scope. Omit since.", True)
+            if cached not in self.cache:
+                return reply("Expired revision. Request fresh Brief.", True)
+            lines = self.cache[cached][2]
+            opts = self.cache[cached][3]
+            self.stats["cache_hits"] += 1
+        else:
+            result = await self.call("Snapshot", opts)
+            if result.isError or any(x.type != "text" for x in result.content):
+                return result
+            lines = [s.rstrip() for x in result.content for s in x.text.splitlines() if s.strip()]
+        needles = [term.casefold() for term in args.get("any_of", [args.get("match", "")])]
+        selected = []
+        for line in lines:
+            folded = line.casefold()
+            if any(term in folded for term in needles):
+                selected.append(line)
+        filtered = len(lines) - len(selected)
+        extra = {}
+        if args.get("dedup"):
+            unique = list(dict.fromkeys(selected))
+            extra["duplicates"] = len(selected) - len(unique)
+            selected = unique
         raw = "\n".join(selected)
-        budget = args.get("budget", 4000)
-        current = raw[:budget].splitlines()
-        rev = secrets.token_hex(8)
-        data = {"rev": rev, "lines": current, "filtered": len(lines)-len(selected),
-                "clipped": len(raw) > budget, "tree_cap": opts["max_tree_elements"]}
+        start = args.get("offset", 0)
+        end = start + args.get("budget", 4000)
+        current = raw[start:end].splitlines()
+        if end < len(raw):
+            extra["next_offset"] = end
+        if cached:
+            extra["historical"] = True
+        rev = cached or secrets.token_hex(8)
+        data = {"rev": rev, "lines": current, "filtered": filtered,
+                "clipped": len(raw) > end, "tree_cap": opts["max_tree_elements"], **extra}
         if since in self.cache and self.cache[since][0] == scope:
-            old = self.cache[since][1]
+            _, old, source, _ = self.cache[since]
+            if lines == source:
+                self.cache.move_to_end(since)
+                self.stats["unchanged"] += 1
+                return reply({"rev": since, "base": since, "edits": []})
             edits = [[i, j, current[a:b]] for op, i, j, a, b in
                      SequenceMatcher(None, old, current).get_opcodes() if op != "equal"]
-            if len(pack(edits)) + 32 < len(pack(current)):
-                del data["lines"]
-                data.update(base=since, edits=edits[::-1])
-        self.cache[rev] = (scope, current)
-        if len(self.cache) > 8:
-            self.cache.popitem(last=False)
+            delta = dict(data, base=since, edits=edits[::-1])
+            del delta["lines"]
+            if len(pack(delta).encode()) < len(pack(data).encode()):
+                data = delta
+                self.stats["deltas"] += 1
+        if not cached:
+            self.cache[rev] = (scope, current, lines, opts)
+            while len(self.cache) > 8 or sum(
+                    sum(len(row) for row in v[2]) for v in self.cache.values()) > 1500000:
+                self.cache.popitem(last=False)
+            if rev not in self.cache:
+                data["uncached"] = True
         return reply(data)
 
     async def batch(self, args):
-        if len(args) != 1:
+        if ("steps" in args) == ("recipe" in args):
             return reply("Choose steps or recipe", True)
         steps = args.get("steps") or self.recipes[args["recipe"]]
         jsonschema.validate(steps, STEPS)
+        last_scope = None
         for i, step in enumerate(steps):
+            if step.get("changed") and (step["tool"] != "Snapshot" or
+                    last_scope != step.get("args", {})):
+                return reply("changed requires an earlier Snapshot with identical args", True)
+            if step["tool"] == "Snapshot":
+                last_scope = step.get("args", {})
             name, params = step["tool"], step.get("args", {})
             if name not in self.allowed or name not in self.native:
                 return reply({"blocked": i, "completed": 0}, True)
@@ -140,15 +205,44 @@ class Adapter:
         if any(s["tool"] in WRITE for s in steps) and (
                 steps[-1]["tool"] != "Snapshot" or not steps[-1].get("expect")):
             return reply("End input batches with Snapshot and expect", True)
+        focus = args.get("focus")
+        bound = self.foreground() if focus else None
+        if focus and (not bound or focus.casefold() not in bound[1].casefold()):
+            return reply({"completed": 0, "reason": "unexpected foreground"}, True)
+        report = []
+        previous = None
         try:
             for i, step in enumerate(steps):
-                result = await self.call(step["tool"], step.get("args", {}))
+                name = step["tool"]
+                if bound:
+                    now = self.foreground()
+                    if not now or now[0] != bound[0] or focus.casefold() not in now[1].casefold():
+                        return reply({"completed": i, "reason": "foreground changed"}, True)
+                start = perf_counter()
+                result = await self.call(name, step.get("args", {}))
                 body = "\n".join(x.text for x in result.content if x.type == "text")
-                if result.isError or step.get("expect", "") not in body:
+                reason = None
+                if result.isError:
+                    reason = "tool error"
+                elif step.get("expect", "") not in body:
+                    reason = "missing text"
+                elif step.get("changed") and body == previous:
+                    reason = "unchanged snapshot"
+                if reason:
                     return reply({"completed": i, "check_failed_at": i,
-                                  "reason": "tool error" if result.isError else "missing text",
-                                  "inspect_before_retry": True}, True)
-            return reply({"completed": len(steps), "checks": sum("expect" in s for s in steps)})
+                                  "reason": reason, "inspect_before_retry": True}, True)
+                if args.get("report"):
+                    row = {"tool": name, "ms": round(1000*(perf_counter()-start))}
+                    if name == "Snapshot" and previous is not None:
+                        row["changed"] = previous != body
+                    report.append(row)
+                if name == "Snapshot":
+                    previous = body
+            summary = {"completed": len(steps), "checks": sum(
+                ("expect" in s) + int(s.get("changed", False)) for s in steps)}
+            if report:
+                summary["steps"] = report
+            return reply(summary)
         finally:
             status = await self.call("ControlStatus", {"release": True})
             if status.isError:

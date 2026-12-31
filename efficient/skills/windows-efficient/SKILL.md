@@ -13,3 +13,11 @@ Use RunLocal for reviewed repeatable checks. Require approval for each batch
 that changes state and inspect its recipe locally first. Stop on takeover or
 unexpected output. Check the end result independently before reporting success.
 Release ControlStatus(release=true) on completion or before waiting.
+
+Group up to 32 literal searches with Brief(any_of=[...]). Only reuse cached=rev
+to answer questions about that past observation, never to target an input.
+For fresh checks use since. If the revision is unchanged keep the prior view.
+Use dedup only when multiplicity is irrelevant. For a single-window input
+batch set focus to a distinctive title substring. Pair changed=true on a later
+Snapshot with an explicit expected outcome and identical snapshot arguments.
+Request report only for diagnostics.

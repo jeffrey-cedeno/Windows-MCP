@@ -77,6 +77,92 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
         res = await self.a.run("Snapshot", {"window": "editor"})
         self.assertEqual(res.content[0].text, DATA)
 
+    async def test_historical(self):
+        self.fake.lines = DATA + "\nButton 99: available"
+        first = unpack(await self.a.run("Brief", {"budget": 256}))
+        self.fake.lines = "new content"
+        hit = unpack(await self.a.run("Brief", {"cached": first["rev"],
+                                                "match": "button 99", "dedup": True}))
+        self.assertEqual(hit["lines"], ["Button 99: available"])
+        self.assertEqual(hit["duplicates"], 1)
+        self.assertTrue(hit["historical"])
+        page = unpack(await self.a.run("Brief", {"cached": first["rev"],
+                                                 "offset": first["next_offset"]}))
+        self.assertEqual(page["lines"][0], DATA[256:].splitlines()[0])
+        self.assertEqual(len(self.fake.calls), 1)
+        self.assertTrue((await self.a.run("Brief", {"cached": first["rev"], "window": "new"})).isError)
+
+    async def test_hidden_change(self):
+        first = unpack(await self.a.run("Brief", {"budget": 256}))
+        opts = {"budget": 256, "since": first["rev"]}
+        same = unpack(await self.a.run("Brief", opts))
+        self.assertEqual(same["rev"], first["rev"])
+        self.assertEqual(same["edits"], [])
+        self.fake.lines = DATA.replace("Button 99: available", "gone")
+        changed = unpack(await self.a.run("Brief", opts))
+        self.assertNotEqual(changed["rev"], first["rev"])
+        self.assertEqual(changed["edits"], [])
+        self.assertTrue(changed["clipped"])
+        self.assertEqual(len(self.fake.calls), 3)
+
+    async def test_expiry(self):
+        first = unpack(await self.a.run("Brief", {}))
+        for _ in range(8):
+            await self.a.run("Brief", {})
+        self.assertTrue((await self.a.run("Brief", {"cached": first["rev"]})).isError)
+        self.assertIn("lines", unpack(await self.a.run("Brief", {"since": first["rev"]})))
+
+    async def test_lost_focus(self):
+        active = Adapter(self.fake, TOOLS, actions=True)
+        states = iter([(100, "Editor"), (100, "Editor"), (101, "Editor")])
+        active.foreground = lambda: next(states)
+        result = await active.run("RunLocal", {"steps": [CHECK, {"tool": "Click"}, CHECK],
+                                               "focus": "Editor"})
+        self.assertTrue(result.isError)
+        self.assertEqual(unpack(result)["completed"], 1)
+        self.assertEqual([c[0] for c in self.fake.calls], ["Snapshot", "ControlStatus"])
+
+    async def test_focus_missing(self):
+        self.a.foreground = lambda: None
+        self.assertTrue((await self.a.run("RunLocal", {"recipe": "sample", "focus": "Editor"})).isError)
+        self.assertFalse(self.fake.calls)
+
+    async def test_change_assertion(self):
+        changed = dict(CHECK, changed=True)
+        for steps in ([changed], [CHECK, dict(changed, args={"window": "other"})]):
+            self.assertTrue((await self.a.run("RunLocal", {"steps": steps})).isError)
+        self.assertFalse(self.fake.calls)
+        result = await self.a.run("RunLocal", {"steps": [CHECK, changed]})
+        self.assertTrue(result.isError)
+        self.assertEqual(unpack(result)["reason"], "unchanged snapshot")
+        result = await self.a.run("RunLocal", {"steps": [CHECK, CHECK], "report": True})
+        self.assertFalse(unpack(result)["steps"][1]["changed"])
+
+    async def test_live_change(self):
+        native = self.fake.call_tool
+
+        async def edit(name, args):
+            if name == "Click":
+                self.fake.lines = "saved"
+            return await native(name, args)
+
+        self.fake.call_tool = edit
+        active = Adapter(self.fake, TOOLS, actions=True)
+        active.foreground = lambda: (25, "Editor")
+        result = await active.run("RunLocal", {"steps": [CHECK, {"tool": "Click"},
+            {"tool": "Snapshot", "expect": "saved", "changed": True}], "report": True,
+            "focus": "editor"})
+        self.assertFalse(result.isError)
+        self.assertTrue(unpack(result)["steps"][-1]["changed"])
+        self.assertEqual(unpack(result)["checks"], 3)
+
+    async def test_multi(self):
+        opts = {"any_of": ["button 20:", "BUTTON 10:", "20:"]}
+        result = unpack(await self.a.run("Brief", opts))
+        self.assertEqual(result["lines"], ["Button 10: available", "Button 20: available"])
+        self.assertTrue((await self.a.run("Brief", dict(opts, match="x"))).isError)
+        self.assertEqual(len(self.fake.calls), 1)
+
     async def test_stdio(self):
         child = StdioServerParameters(command=sys.executable, args=[str(ROOT/"fixture.py")])
         async with stdio_client(child) as io, ClientSession(*io) as session:
@@ -85,6 +171,8 @@ class TestBridge(unittest.IsolatedAsyncioTestCase):
             self.assertTrue({"Snapshot", "Brief", "UsageLocal", "RunLocal"} <= names)
             result = await session.call_tool("Brief", {"match": "Button 10"})
             self.assertEqual(unpack(result)["lines"], ["Button 10: available"])
+            cached = await session.call_tool("Brief", {"cached": unpack(result)["rev"], "match": "Button 20"})
+            self.assertEqual(unpack(cached)["lines"], ["Button 20: available"])
             self.assertTrue((await session.call_tool("Brief", {"limit": -1})).isError)
             self.assertFalse((await session.call_tool("RunLocal", {"steps": [CHECK]})).isError)
 
